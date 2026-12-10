@@ -1334,6 +1334,7 @@ def plot_combined_skymap(
     return fig, ax
 
 
+
 def calculate_dipole_direction(
     probability,
     nside,
@@ -1341,8 +1342,14 @@ def calculate_dipole_direction(
     chunk_size=250_000
 ):
     """
-    Calculate the probability-weighted dipole direction
-    of a HEALPix probability map.
+    Calculate the first directional moment and conventional
+    dipole anisotropy of a HEALPix probability map.
+
+    The conventional dipole vector is defined by
+
+        d = 3 * integral[P(n) * n dOmega]
+
+    for a normalized probability distribution.
 
     Parameters
     ----------
@@ -1361,69 +1368,52 @@ def calculate_dipole_direction(
     Returns
     -------
     dict
-        Dipole vector, amplitude, and direction in ICRS
+        Mean resultant vector and amplitude, conventional
+        dipole vector and amplitude, and direction in ICRS
         and Galactic coordinates.
     """
 
     probability = np.asarray(probability, dtype=np.float64)
 
-    # Validate input map
     if probability.ndim != 1:
-        raise ValueError(
-            "The probability map must be a one-dimensional array."
-        )
+        raise ValueError("Probability map must be one-dimensional.")
 
-    expected_npix = 12 * nside**2
+    expected_npix = hp.nside2npix(nside)
 
     if len(probability) != expected_npix:
         raise ValueError(
-            f"Expected {expected_npix} pixels for nside={nside}, "
-            f"but received {len(probability)}."
+            f"Expected {expected_npix} pixels, got {len(probability)}."
         )
 
     if not np.all(np.isfinite(probability)):
-        raise ValueError(
-            "The probability map contains non-finite values."
-        )
+        raise ValueError("Non-finite probability values.")
 
     if np.any(probability < 0):
-        raise ValueError(
-            "The probability map contains negative values."
-        )
+        raise ValueError("Negative probability values.")
 
-    if not np.isclose(
-        probability.sum(), 1.0, rtol=1e-7, atol=1e-10
-    ):
-        raise ValueError(
-            "The probability map must be normalized to one."
-        )
+    if not np.isclose(probability.sum(), 1.0, rtol=1e-7, atol=1e-10):
+        raise ValueError("Probability map must sum to one.")
 
     if chunk_size <= 0:
         raise ValueError("chunk_size must be positive.")
 
-    # Select coordinate frame
     frame = frame.lower()
 
     if frame == "icrs":
         coordinate_frame = ICRS()
-
     elif frame == "galactic":
         coordinate_frame = Galactic()
-
     else:
-        raise ValueError(
-            "frame must be either 'icrs' or 'galactic'."
-        )
+        raise ValueError("frame must be 'icrs' or 'galactic'.")
 
-    # Set up the HEALPix grid
     hpx = HEALPix(
         nside=nside,
         order="nested",
         frame=coordinate_frame
     )
 
-    # Accumulate probability-weighted direction vector
-    dipole_vector = np.zeros(3, dtype=np.float64)
+    # First directional moment
+    mean_vector = np.zeros(3, dtype=np.float64)
 
     for start in range(0, len(probability), chunk_size):
 
@@ -1433,37 +1423,33 @@ def calculate_dipole_direction(
         coords = hpx.healpix_to_skycoord(indices)
         vectors = coords.cartesian.xyz.value.T
 
-        dipole_vector += probability[start:stop] @ vectors
+        mean_vector += probability[start:stop] @ vectors
 
-    # Calculate dipole amplitude
+    mean_amplitude = np.linalg.norm(mean_vector)
+
+    if not np.isfinite(mean_amplitude):
+        raise ValueError("Invalid mean resultant amplitude.")
+
+    # Conventional dipole vector and amplitude
+    dipole_vector = 3.0 * mean_vector
     dipole_amplitude = np.linalg.norm(dipole_vector)
 
-    if (
-        not np.isfinite(dipole_amplitude)
-        or dipole_amplitude <= 0
-    ):
+    # Direction is undefined for an exactly isotropic distribution.
+    if mean_amplitude < 1e-12:
         raise ValueError(
-            "The dipole vector has zero or invalid amplitude."
+            "Dipole direction is undefined: first moment is approximately zero."
         )
 
-    # Normalize dipole vector
-    dipole_unit_vector = dipole_vector / dipole_amplitude
+    direction = mean_vector / mean_amplitude
 
-    # Convert dipole direction into spherical coordinates
     longitude = np.degrees(
-        np.arctan2(
-            dipole_unit_vector[1],
-            dipole_unit_vector[0]
-        )
-    ) % 360
+        np.arctan2(direction[1], direction[0])
+    ) % 360.0
 
     latitude = np.degrees(
-        np.arcsin(
-            np.clip(dipole_unit_vector[2], -1.0, 1.0)
-        )
+        np.arcsin(np.clip(direction[2], -1.0, 1.0))
     )
 
-    # Construct coordinates in the native map frame
     if frame == "icrs":
 
         dipole_icrs = SkyCoord(
@@ -1485,13 +1471,19 @@ def calculate_dipole_direction(
         dipole_icrs = dipole_galactic.icrs
 
     return {
+        "mean_resultant_vector": mean_vector,
+        "mean_resultant_amplitude": mean_amplitude,
+
         "dipole_vector": dipole_vector,
         "dipole_amplitude": dipole_amplitude,
+
         "ra_deg": dipole_icrs.ra.deg,
         "dec_deg": dipole_icrs.dec.deg,
+
         "galactic_l_deg": dipole_galactic.l.deg,
         "galactic_b_deg": dipole_galactic.b.deg,
     }
+
 
 
 def calculate_delta_p(probability, order):
